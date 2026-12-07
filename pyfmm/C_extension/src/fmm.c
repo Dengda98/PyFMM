@@ -27,6 +27,38 @@
 
 
 
+#define FMM_MAX_PARENTS 9  ///< 三维三阶差分最多使用的上游节点数
+
+typedef struct {
+    size_t parent[FMM_MAX_PARENTS];  ///< 上游走时节点的展平索引
+    real_t weight[FMM_MAX_PARENTS];  ///< 对应上游走时的局部导数
+    real_t slw_weight;              ///< 对当前节点慢度的局部导数
+    size_t count;                   ///< 有效上游节点数
+} FMM_STENCIL;
+
+typedef struct {
+    FMM_STENCIL *nodes;  ///< 每个节点最终采用的更新关系
+    size_t *order;       ///< 参与更新的节点接受顺序
+    size_t count;        ///< 已接受的更新节点数
+    bool *fixed;         ///< 固定走时节点标记
+} FMM_RECORD;
+
+static HEAP_DATA * FastMarching_with_initial_record(
+    const real_t *rs, size_t nr,
+    const real_t *ts, size_t nt,
+    const real_t *ps, size_t np,
+    size_t maxodr,  const real_t *Slw, real_t *TT,
+    char *FMM_stat, bool sphcoord, bool *edgeStop, bool printbar,
+    HEAP_DATA *FMM_data, size_t *psize, size_t *pcap, size_t *NroIdx, size_t *pNdots, FMM_RECORD *record);
+static real_t get_neighbour_travt_record(
+    size_t nr, size_t nt, size_t np, size_t ntp,
+    size_t ir, size_t it, size_t ip, size_t idx,
+    size_t maxodr, real_t *TT,
+    char *FMM_stat,  real_t s,
+    real_t dr, real_t dt, real_t dp,
+    char *stat, FMM_STENCIL *stencil);
+
+
 void FastMarching(
     const real_t *rs, size_t nr,
     const real_t *ts, size_t nt,
@@ -124,6 +156,26 @@ HEAP_DATA * FastMarching_with_initial(
     char *FMM_stat, bool sphcoord, bool *edgeStop, bool printbar,
     HEAP_DATA *FMM_data, size_t *psize, size_t *pcap, size_t *NroIdx, size_t *pNdots)
 {
+    return FastMarching_with_initial_record(
+        rs, nr, ts, nt, ps, np, maxodr, Slw, TT, FMM_stat, sphcoord, edgeStop, printbar,
+        FMM_data, psize, pcap, NroIdx, pNdots, NULL);
+}
+
+
+/**
+ * 推进 FMM 波前，可选记录局部导数与接受顺序
+ *
+ * @copydetails FastMarching_with_initial
+ * @param record   (inout)非NULL时记录各节点最终采用的更新关系
+ */
+static HEAP_DATA * FastMarching_with_initial_record(
+    const real_t *rs, size_t nr,
+    const real_t *ts, size_t nt,
+    const real_t *ps, size_t np,
+    size_t maxodr,  const real_t *Slw, real_t *TT,
+    char *FMM_stat, bool sphcoord, bool *edgeStop, bool printbar,
+    HEAP_DATA *FMM_data, size_t *psize, size_t *pcap, size_t *NroIdx, size_t *pNdots, FMM_RECORD *record)
+{
     real_t dr = (nr>1)? rs[1] - rs[0] : 0.0;
     real_t dt = (nt>1)? ts[1] - ts[0] : 0.0;
     real_t dp = (np>1)? ps[1] - ps[0] : 0.0;
@@ -161,12 +213,16 @@ HEAP_DATA * FastMarching_with_initial(
     // printf("loop start, size=%d\n", *psize );
     char travt_stat;
     real_t maxtravt=-999;
+    size_t maxidx = 0;
     while(*psize > 0){
 
         // get the minimum one 
         popdata = HeapPop(FMM_data, psize, NroIdx, TT);
         idx0 = popdata;
         FMM_stat[idx0] = FMM_ALV;
+        if(record != NULL && !record->fixed[idx0]){
+            record->order[record->count++] = idx0;
+        }
 
         unravel_index(idx0, ntp, np, &ir0, &it0, &ip0);
         travt0 = TT[idx0];
@@ -179,7 +235,10 @@ HEAP_DATA * FastMarching_with_initial(
 
         
 
-        if(travt0 > maxtravt) maxtravt = travt0;
+        if(travt0 > maxtravt){
+            maxtravt = travt0;
+            maxidx = idx0;
+        }
         else if(travt0 < maxtravt){
             // 当在源点附近使用加密网格时，由于需要使用一般方法初始化源点附近的走时，
             printf("pNdots=%zu, WRONG! travt0(%f) < maxtravt(%f) \n", *pNdots, travt0, maxtravt);
@@ -222,20 +281,21 @@ HEAP_DATA * FastMarching_with_initial(
             travt_bak = *pt;
             if(travt1 < travt_bak)  *pt = travt1;
 
+            FMM_STENCIL stencil;
             if(sphcoord){
-                travt = get_neighbour_travt(
+                travt = get_neighbour_travt_record(
                     nr, nt, np, ntp,
                     ir, it, ip, idx,
                     maxodr, TT,
                     FMM_stat, s, dr, dt*rs[ir], dp*rs[ir]*sin_ts[it], 
-                    &travt_stat);
+                    &travt_stat, record != NULL ? &stencil : NULL);
             } else {
-                travt = get_neighbour_travt(
+                travt = get_neighbour_travt_record(
                     nr, nt, np, ntp,
                     ir, it, ip, idx,
                     maxodr, TT,
                     FMM_stat, s, dr, dt, dp, 
-                    &travt_stat);
+                    &travt_stat, record != NULL ? &stencil : NULL);
             }
             
             // printf("k, travt, travt_bak = %d, %f, %f\n", k, travt, travt_bak);
@@ -243,14 +303,25 @@ HEAP_DATA * FastMarching_with_initial(
             if(travt_stat<0 || travt<0) {
                 // printf("get_neighbour_travt failed, use the lazy one.\n");
                 travt = travt1;
+                if(record != NULL){
+                    stencil = (FMM_STENCIL){.parent = {idx0}, .weight = {1.0}, .slw_weight = h, .count = 1};
+                }
             }
 
             // Forced Causality
-            if(travt < maxtravt) travt = maxtravt;
+            if(travt < maxtravt){
+                travt = maxtravt;
+                if(record != NULL){
+                    stencil = (FMM_STENCIL){.parent = {maxidx}, .weight = {1.0}, .count = 1};
+                }
+            }
 
             if(travt < TT[idx]){
                 // printf("get, travt, TT[idx] = %f, %f\n", travt, TT[idx]);
                 TT[idx] = travt;
+                if(record != NULL){
+                    record->nodes[idx] = stencil;
+                }
 
                 if(*pstat == FMM_CLS){ // CLOSE
                     MinHeap_AdjustUp(FMM_data, NroIdx[idx], NroIdx, TT);
@@ -626,6 +697,24 @@ real_t get_neighbour_travt(
     char *FMM_stat,  real_t s,
     real_t dr, real_t dt, real_t dp,
     char *stat)
+{
+    return get_neighbour_travt_record(nr, nt, np, ntp, ir, it, ip, idx, maxodr, TT, FMM_stat, s, dr, dt, dp, stat, NULL);
+}
+
+
+/**
+ * 求解局部程函方程，并对实际采用的差分模板求导
+ *
+ * @copydetails get_neighbour_travt
+ * @param stencil   (out)非NULL时返回上游走时导数及当前慢度导数
+ */
+static real_t get_neighbour_travt_record(
+    size_t nr, size_t nt, size_t np, size_t ntp,
+    size_t ir, size_t it, size_t ip, size_t idx,
+    size_t maxodr, real_t *TT,
+    char *FMM_stat,  real_t s,
+    real_t dr, real_t dt, real_t dp,
+    char *stat, FMM_STENCIL *stencil)
 {   
     if(stat!=NULL) *stat = 0;
 
@@ -646,6 +735,7 @@ real_t get_neighbour_travt(
     real_t dif, pos_dif, neg_dif;
     real_t acoef, bcoef;
     real_t pos_acoef, neg_acoef, pos_bcoef, neg_bcoef;
+    real_t axis_a[3], axis_b[3];
     //------------------------------------------- R ---------------------------------------
     // --------------------------------------- negative -----------------------------------
     for(odr=0; odr<maxodr; ++odr){
@@ -680,6 +770,8 @@ real_t get_neighbour_travt(
         for(i=0; i<=odrR; tarrR[i]=tarr[i], ++i);
     }
     if(dif < 0.0) acoef = bcoef = 0.0;
+    axis_a[0] = acoef;
+    axis_b[0] = bcoef;
     Acoef += acoef*acoef;
     Bcoef += 2*acoef*bcoef;
     Ccoef += bcoef*bcoef;
@@ -721,6 +813,8 @@ real_t get_neighbour_travt(
     if(dif < 0.0){
         acoef = bcoef = 0.0;
     }
+    axis_a[1] = acoef;
+    axis_b[1] = bcoef;
     Acoef += acoef*acoef;
     Bcoef += 2*acoef*bcoef;
     Ccoef += bcoef*bcoef;
@@ -762,6 +856,8 @@ real_t get_neighbour_travt(
     if(dif < 0.0){
         acoef = bcoef = 0.0;
     }
+    axis_a[2] = acoef;
+    axis_b[2] = bcoef;
     Acoef += acoef*acoef;
     Bcoef += 2*acoef*bcoef;
     Ccoef += bcoef*bcoef;
@@ -785,6 +881,7 @@ real_t get_neighbour_travt(
     }
         
 
+    bool clipped = jdg == 0.0;
     jdg = sqrt(jdg);
 #if _PRINT_ODR_BUG_ == 1
     {
@@ -793,12 +890,193 @@ real_t get_neighbour_travt(
     // getchar();
     }
 #endif
-    return (Bcoef + jdg)/(2.0*Acoef);
+    real_t result = (Bcoef + jdg)/(2.0*Acoef);
+    if(stencil != NULL){
+        // 对选定的差分模板作隐式求导，判别式截断分支单独求导
+        const size_t orders[3] = {odrR, odrT, odrP};
+        const size_t strides[3] = {ntp, np, 1};
+        const int signs[3] = {sgn_r, sgn_t, sgn_p};
+        const real_t steps[3] = {dr, dt, dp};
+        const real_t bweights[3][3] = {{1.0, 0.0, 0.0}, {2.0, -0.5, 0.0}, {3.0, -1.5, 1.0/3.0}};
+        real_t denom = Acoef*result - Bcoef/2.0;
+        *stencil = (FMM_STENCIL){0};
+        stencil->slw_weight = clipped ? 0.0 : s/denom;
+        for(size_t axis=0; axis<3; ++axis){
+            if(axis_a[axis] == 0.0){
+                continue;
+            }
+            real_t factor = clipped ? axis_a[axis]/Acoef : (axis_a[axis]*result-axis_b[axis])/denom;
+            for(size_t k=0; k<orders[axis]; ++k){
+                size_t offset = (k+1)*strides[axis];
+                size_t parent = signs[axis] > 0 ? idx-offset : idx+offset;
+                size_t n = stencil->count++;
+                stencil->parent[n] = parent;
+                stencil->weight[n] = factor*bweights[orders[axis]-1][k]/steps[axis];
+            }
+        }
+    }
+    return result;
 
 }
 
 
 
+
+
+/**
+ * 计算坐标点到震源的距离，球坐标使用弦长
+ *
+ * @param r          (in)节点维度1坐标
+ * @param t          (in)节点维度2坐标
+ * @param p          (in)节点维度3坐标
+ * @param rr         (in)震源维度1坐标
+ * @param tt         (in)震源维度2坐标
+ * @param pp         (in)震源维度3坐标
+ * @param sphcoord   (in)是否使用球坐标
+ * @return 节点与震源的距离
+ */
+static real_t source_distance(real_t r, real_t t, real_t p, real_t rr, real_t tt, real_t pp, bool sphcoord)
+{
+    if(r == rr && t == tt && p == pp){
+        return 0.0;
+    }
+    if(sphcoord){
+        rtp2xyz(r, t, p, &r, &t, &p);
+        rtp2xyz(rr, tt, pp, &rr, &tt, &pp);
+    }
+    real_t dr = r-rr;
+    real_t dt = t-tt;
+    real_t dp = p-pp;
+    return sqrt(dr*dr + dt*dt + dp*dp);
+}
+
+/**
+ * 将插值结果的伴随量按相同权重累加回网格
+ *
+ * @param indices   (in)插值单元的三个维度索引
+ * @param weights   (in)三次线性插值权重
+ * @param ntp       (in)维度2长度与维度3长度的乘积
+ * @param np        (in)维度3长度
+ * @param value     (in)插值结果的伴随量
+ * @param adjoint   (inout)网格伴随数组
+ */
+static void scatter_interpolation(
+    const size_t indices[6], const real_t weights[2][2][2], size_t ntp, size_t np, real_t value, real_t *adjoint)
+{
+    for(size_t i=0; i<2; ++i){
+        for(size_t j=0; j<2; ++j){
+            for(size_t k=0; k<2; ++k){
+                size_t idx = indices[i]*ntp + indices[2+j]*np + indices[4+k];
+                adjoint[idx] += value*weights[i][j][k];
+            }
+        }
+    }
+}
+
+int FastMarching_adjoint(
+    const real_t *rs, size_t nr, const real_t *ts, size_t nt, const real_t *ps, size_t np,
+    real_t rr, real_t tt, real_t pp, size_t maxodr, const real_t *Slw,
+    const real_t *receivers, const real_t *observed, const real_t *weights, size_t nrec,
+    real_t *TT, real_t *Adj, bool sphcoord, bool printbar)
+{
+    size_t ntp = nt*np;
+    size_t n = nr*ntp;
+    size_t remaining = n;
+    size_t heapsize = 0;
+    size_t heapcapacity = nr*nt + ntp + nr*np;
+    char *state = malloc1d(n, sizeof(char));
+    size_t *heapindex = malloc1d(n, sizeof(size_t));
+    HEAP_DATA *heap = malloc1d(heapcapacity, sizeof(HEAP_DATA));
+    FMM_RECORD record = {
+        .nodes = malloc1d(n, sizeof(FMM_STENCIL)),
+        .order = malloc1d(n, sizeof(size_t)),
+        .fixed = malloc1d(n, sizeof(bool))
+    };
+
+    real_t dr = nr > 1 ? rs[1]-rs[0] : 1.0;
+    real_t dt = nt > 1 ? ts[1]-ts[0] : 1.0;
+    real_t dp = np > 1 ? ps[1]-ps[0] : 1.0;
+    int status = 0;
+
+    // 插值源点慢度并初始化走时
+    size_t source_indices[6];
+    real_t source_weights[2][2][2];
+    real_t source_slowness = trilinear_one_ravel(
+        rs, nr, ts, nt, ps, np, ntp, Slw, rr, tt, pp, false,
+        NULL, NULL, NULL, source_indices, source_weights);
+    for(size_t i=0; i<n; ++i){
+        size_t ir, it, ip;
+        unravel_index(i, ntp, np, &ir, &it, &ip);
+        real_t distance = source_distance(rs[ir], ts[it], ps[ip], rr, tt, pp, sphcoord);
+        record.fixed[i] = (nr == 1 || fabs((rs[ir]-rr)/dr) <= 1.0+1e-12) &&
+                          (nt == 1 || fabs((ts[it]-tt)/dt) <= 1.0+1e-12) &&
+                          (np == 1 || fabs((ps[ip]-pp)/dp) <= 1.0+1e-12);
+        state[i] = record.fixed[i] ? FMM_ALV : FMM_FAR;
+        TT[i] = record.fixed[i] ? distance*source_slowness : 9.9e30;
+        Adj[i] = 0.0;
+        if(record.fixed[i]){
+            if((nr > 1 && (ir == 0 || ir == nr-1)) ||
+               (nt > 1 && (it == 0 || it == nt-1)) ||
+               (np > 1 && (ip == 0 || ip == np-1))){
+                status = 1;
+            }
+            heap = HeapPush(heap, &heapsize, &heapcapacity, i, heapindex, TT);
+            --remaining;
+        }
+    }
+
+    heap = FastMarching_with_initial_record(
+        rs, nr, ts, nt, ps, np, maxodr, Slw, TT, state, sphcoord, NULL, printbar,
+        heap, &heapsize, &heapcapacity, heapindex, &remaining, &record);
+
+    real_t *time_adjoint = malloc1d(n, sizeof(real_t));
+    for(size_t i=0; i<n; ++i){
+        time_adjoint[i] = 0.0;
+    }
+
+    // 观测走时与残差注入使用相同插值算子，不作网格体积归一化
+    for(size_t i=0; i<nrec; ++i){
+        size_t indices[6];
+        real_t factors[2][2][2];
+        real_t predicted = trilinear_one_ravel(
+            rs, nr, ts, nt, ps, np, ntp, TT, receivers[3*i], receivers[3*i+1], receivers[3*i+2], false,
+            NULL, NULL, NULL, indices, factors);
+        real_t residual = predicted-observed[i];
+        scatter_interpolation(indices, factors, ntp, np, weights != NULL ? weights[i]*residual : residual, time_adjoint);
+    }
+
+    // 上游节点已在正演中固定，按接受顺序反向累加即可，无需再次使用堆
+    for(size_t k=record.count; k>0; --k){
+        size_t i = record.order[k-1];
+        const FMM_STENCIL *node = record.nodes+i;
+        real_t value = time_adjoint[i];
+        Adj[i] += value*node->slw_weight;
+        for(size_t j=0; j<node->count; ++j){
+            time_adjoint[node->parent[j]] += value*node->weight[j];
+        }
+    }
+
+    // 累加解析初值的慢度导数，并按插值权重回传
+    real_t source_adjoint = 0.0;
+    for(size_t i=0; i<n; ++i){
+        if(record.fixed[i]){
+            size_t ir, it, ip;
+            unravel_index(i, ntp, np, &ir, &it, &ip);
+            real_t distance = source_distance(rs[ir], ts[it], ps[ip], rr, tt, pp, sphcoord);
+            source_adjoint += time_adjoint[i]*distance;
+        }
+    }
+    scatter_interpolation(source_indices, source_weights, ntp, np, source_adjoint, Adj);
+    free(time_adjoint);
+
+    free(record.nodes);
+    free(record.order);
+    free(record.fixed);
+    free(state);
+    free(heapindex);
+    free(heap);
+    return status;
+}
 
 
 real_t FMM_raytracing(

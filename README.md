@@ -22,9 +22,15 @@
 
 **欢迎Star！**
 
-[**PyFMM**](https://github.com/Dengda98/PyFMM) 是一个基于 **Fast Marching/Sweeping Method** 求解程函方程 $|\nabla T|^2 = s^2$ 的C/Python程序包，包括示例和注释。  其中 **Fast Sweeping Method** 包括了并行版本，详见[**在线文档**](https://pyfmm.readthedocs.io/zh-cn/latest/)或文献 [(Zhao, 2007)](https://www.jstor.org/stable/43693378)。
+[**PyFMM**](https://github.com/Dengda98/PyFMM) 是一个基于 **Fast Marching/Sweeping Method** 求解程函方程 $|\nabla T|^2 = s^2$ 的C/Python程序包，包括示例和注释，并支持基于 FMM 的伴随场计算，以获得走时误差函数对慢度的梯度。  其中 **Fast Sweeping Method** 包括了并行版本，详见[**在线文档**](https://pyfmm.readthedocs.io/zh-cn/latest/)或文献 [(Zhao, 2007)](https://www.jstor.org/stable/43693378)。
 
-[**PyFMM**](https://github.com/Dengda98/PyFMM) is a C/Python package for solving eikonal equation using Fast Marching/Sweeping Method, with examples and annotations.  
+[**PyFMM**](https://github.com/Dengda98/PyFMM) is a C/Python package for solving eikonal equation using Fast Marching/Sweeping Method, with examples and annotations. It also supports FMM-based discrete adjoint calculations for gradients of traveltime misfit with respect to slowness.
+
+<p align="center">
+  <img src="./figs/adjoint.png" alt="FMM traveltime field and slowness adjoint gradient" width="100%" />
+</p>
+
+[**FMM 伴随场示例**](./docs/source/examples/05_adjoint.ipynb)：左图为速度模型与走时场，右图为多个接收点走时误差对慢度的梯度。
 
 At present, **PyFMM** can run on
   - [x] Linux
