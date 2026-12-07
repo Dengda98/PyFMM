@@ -7,6 +7,7 @@
 
 
 import os 
+import warnings
 import numpy as np
 import numpy.ctypeslib as npct
 from ctypes import byref, c_int, c_size_t
@@ -349,4 +350,81 @@ def check_slowness(xarr:np.ndarray, yarr:np.ndarray, zarr:np.ndarray, slw:np.nda
     shapexyz = (len(xarr), len(yarr), len(zarr))
     if slw.shape != shapexyz:
         raise ValueError(f"Shape of slowness should be {shapexyz}, but {slw.shape}.")
-    
+
+
+def travel_time_source_adjoint(
+    srcloc: list,
+    xarr: np.ndarray, yarr: np.ndarray, zarr: np.ndarray, slw: np.ndarray,
+    rcvlocs: np.ndarray, observed_tt: np.ndarray,
+    maxodr: int = 2, sphcoord: bool = False,
+    weights: np.ndarray = None, printbar: bool = False):
+    r'''
+        使用 FMM 计算走时场及加权走时平方误差对慢度的梯度
+
+        误差函数为 J = 0.5 * sum(weights * (predicted_tt - observed_tt)**2)
+
+        :param        srcloc:    源点三个坐标，球坐标为半径、余纬和经度，角度单位为弧度
+        :param          xarr:    维度1坐标数组，等距升序，允许单节点
+        :param          yarr:    维度2坐标数组，等距升序，允许单节点
+        :param          zarr:    维度3坐标数组，等距升序，允许单节点
+        :param           slw:    形状为(nx, ny, nz)的慢度场
+        :param       rcvlocs:    形状为(nrec, 3)的接收点坐标
+        :param   observed_tt:    形状为(nrec,)的观测走时
+        :param        maxodr:    最大差分阶数，取1、2或3
+        :param      sphcoord:    是否使用球坐标系
+        :param       weights:    非负观测权重，默认全部为1
+        :param      printbar:    是否打印进度条
+        :return:    (走时场, 慢度梯度)，形状均与 slw 相同
+    '''
+    axes = [np.ascontiguousarray(axis, dtype=np.float64) for axis in (xarr, yarr, zarr)]
+    for name, axis in zip(('xarr', 'yarr', 'zarr'), axes):
+        if axis.ndim != 1 or axis.size == 0 or not np.all(np.isfinite(axis)):
+            raise ValueError(f"{name} must be a nonempty finite one-dimensional array.")
+        if axis.size > 1:
+            spacing = np.diff(axis)
+            if np.any(spacing <= 0.0) or not np.allclose(spacing, spacing[0], rtol=1e-8, atol=1e-12):
+                raise ValueError(f"{name} must be strictly increasing and uniformly spaced.")
+
+    slow = np.ascontiguousarray(slw, dtype=np.float64)
+    if slow.shape != tuple(axis.size for axis in axes) or not np.all(np.isfinite(slow)) or np.any(slow <= 0.0):
+        raise ValueError("slw must match the grid shape and contain only finite positive values.")
+    source = np.asarray(srcloc, dtype=np.float64)
+    receivers = np.ascontiguousarray(rcvlocs, dtype=np.float64)
+    observed = np.ascontiguousarray(observed_tt, dtype=np.float64)
+    if source.shape != (3,) or not np.all(np.isfinite(source)):
+        raise ValueError("srcloc must contain three finite coordinates.")
+    if receivers.ndim != 2 or receivers.shape[1] != 3 or not np.all(np.isfinite(receivers)):
+        raise ValueError("rcvlocs must have shape (nrec, 3) and contain finite coordinates.")
+    if observed.shape != (receivers.shape[0],) or not np.all(np.isfinite(observed)):
+        raise ValueError("observed_tt must have shape (nrec,) and contain finite values.")
+    for dim, axis in enumerate(axes):
+        if source[dim] < axis[0] or source[dim] > axis[-1]:
+            raise ValueError("Source coordinates are outside the grid.")
+        if np.any(receivers[:, dim] < axis[0]) or np.any(receivers[:, dim] > axis[-1]):
+            raise ValueError("Receiver coordinates are outside the grid.")
+    if maxodr not in (1, 2, 3):
+        raise ValueError("maxodr must be 1, 2 or 3.")
+    if sphcoord and (np.any(axes[0] <= 0.0) or np.any(axes[1] <= 0.0) or np.any(axes[1] >= np.pi)):
+        raise ValueError("Spherical grids require positive radii and colatitudes strictly between 0 and pi.")
+
+    if weights is None:
+        obs_weights = np.ones(observed.shape, dtype=np.float64)
+    else:
+        obs_weights = np.ascontiguousarray(weights, dtype=np.float64)
+        if obs_weights.shape != observed.shape or not np.all(np.isfinite(obs_weights)) or np.any(obs_weights < 0.0):
+            raise ValueError("weights must have shape (nrec,) and contain finite nonnegative values.")
+
+    traveltime = np.empty_like(slow)
+    adjoint = np.empty_like(slow)
+    pointer = lambda array: array.ctypes.data_as(c_interfaces.PREAL)
+    status = c_interfaces.C_FastMarching_adjoint(
+        pointer(axes[0]), axes[0].size,
+        pointer(axes[1]), axes[1].size,
+        pointer(axes[2]), axes[2].size,
+        *source, int(maxodr), pointer(slow),
+        pointer(receivers), pointer(observed), pointer(obs_weights), observed.size,
+        pointer(traveltime), pointer(adjoint), bool(sphcoord), bool(printbar))
+    if status == 1:
+        warnings.warn("The analytical source region touches the grid boundary; using the source nodes inside the domain.",
+                      RuntimeWarning, stacklevel=2)
+    return traveltime, adjoint

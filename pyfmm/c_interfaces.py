@@ -77,3 +77,18 @@ def set_fsm_num_threads(n):
         :param       n:    线程数
     '''
     C_set_fsm_num_threads(n)
+
+
+C_FastMarching_adjoint = libfmm.FastMarching_adjoint
+"""C库中计算走时场及慢度梯度的 FastMarching_adjoint"""
+
+C_FastMarching_adjoint.restype = c_int
+C_FastMarching_adjoint.argtypes = [
+    PREAL, c_size_t,
+    PREAL, c_size_t,
+    PREAL, c_size_t,
+    REAL, REAL, REAL,
+    c_size_t, PREAL,
+    PREAL, PREAL, PREAL, c_size_t,
+    PREAL, PREAL, c_bool, c_bool
+]

@@ -228,3 +228,36 @@ real_t FMM_raytracing(
     real_t rr, real_t tt, real_t pp, real_t seglen, real_t segfac,
     const real_t *Slw, const real_t *TT, bool sphcoord,
     real_t *rays, size_t *N, int *stat);
+
+
+/**
+ * 使用 FMM 计算走时场及加权走时平方误差对慢度的梯度
+ *
+ * 目标函数为加权走时残差的平方和除以2
+ *
+ * @param rs             (in)维度1坐标数组
+ * @param nr             (in)维度1长度
+ * @param ts             (in)维度2坐标数组
+ * @param nt             (in)维度2长度
+ * @param ps             (in)维度3坐标数组
+ * @param np             (in)维度3长度
+ * @param rr             (in)源点维度1坐标
+ * @param tt             (in)源点维度2坐标
+ * @param pp             (in)源点维度3坐标
+ * @param maxodr         (in)最大差分阶数，取1、2或3
+ * @param Slw            (in)展平的原网格慢度场
+ * @param receivers      (in)接收点坐标，按每点三个坐标连续存放
+ * @param observed       (in)接收点观测走时
+ * @param weights        (in)观测权重，NULL表示均为1
+ * @param nrec           (in)接收点数量
+ * @param TT             (out)展平的走时场
+ * @param Adj            (out)误差函数对各原网格慢度参数的梯度
+ * @param sphcoord       (in)是否使用球坐标
+ * @param printbar       (in)是否打印进度条
+ * @return 正常返回0，初始化区域触及外边界时返回1
+ */
+int FastMarching_adjoint(
+    const real_t *rs, size_t nr, const real_t *ts, size_t nt, const real_t *ps, size_t np,
+    real_t rr, real_t tt, real_t pp, size_t maxodr, const real_t *Slw,
+    const real_t *receivers, const real_t *observed, const real_t *weights, size_t nrec,
+    real_t *TT, real_t *Adj, bool sphcoord, bool printbar);

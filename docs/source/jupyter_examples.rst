@@ -21,4 +21,5 @@ Jupyter 使用示例
    examples/03_spherical
    examples/03_spherical2
    examples/04_distance
+   examples/05_adjoint
 
