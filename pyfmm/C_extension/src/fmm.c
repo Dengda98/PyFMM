@@ -11,8 +11,9 @@
 #include <math.h>
 #include <assert.h>
 #include <stddef.h>
+#include <string.h>
 #include <unistd.h>
-#include <sys/time.h>
+#include <omp.h>
 
 #include "fmm/const.h"
 #include "fmm/interp.h"
@@ -26,147 +27,247 @@
 #include "fmm/fmm.h"
 
 
+/**
+ * 格式化正演或伴随耗时，短阶段以毫秒显示
+ *
+ * @param started    (in)阶段起始时刻
+ * @param duration   (out)含单位的耗时文本
+ */
+static const char *format_elapsed(double started, char duration[32])
+{
+    double elapsed = omp_get_wtime() - started;
+    if(elapsed < 1.0){
+        snprintf(duration, 32, "%.3g ms", elapsed * 1000.0);
+    } else {
+        snprintf(duration, 32, "%.2f s", elapsed);
+    }
+    return duration;
+}
 
-#define FMM_MAX_PARENTS 9  ///< 三维三阶差分最多使用的上游节点数
 
-typedef struct {
-    size_t parent[FMM_MAX_PARENTS];  ///< 上游走时节点的展平索引
-    real_t weight[FMM_MAX_PARENTS];  ///< 对应上游走时的局部导数
-    real_t slw_weight;              ///< 对当前节点慢度的局部导数
-    size_t count;                   ///< 有效上游节点数
-} FMM_STENCIL;
-
-typedef struct {
-    FMM_STENCIL *nodes;  ///< 每个节点最终采用的更新关系
-    size_t *order;       ///< 参与更新的节点接受顺序
-    size_t count;        ///< 已接受的更新节点数
-    bool *fixed;         ///< 固定走时节点标记
-} FMM_RECORD;
-
-static HEAP_DATA * FastMarching_with_initial_record(
-    const real_t *rs, size_t nr,
-    const real_t *ts, size_t nt,
-    const real_t *ps, size_t np,
-    size_t maxodr,  const real_t *Slw, real_t *TT,
-    char *FMM_stat, bool sphcoord, bool *edgeStop, bool printbar,
-    HEAP_DATA *FMM_data, size_t *psize, size_t *pcap, size_t *NroIdx, size_t *pNdots, FMM_RECORD *record);
+/**
+ * 求解局部程函方程，并对实际采用的差分模板求导
+ *
+ * @copydetails get_neighbour_travt
+ * @param stencil   (out)非NULL时返回上游走时导数及当前慢度导数
+ */
 static real_t get_neighbour_travt_record(
     size_t nr, size_t nt, size_t np, size_t ntp,
     size_t ir, size_t it, size_t ip, size_t idx,
     size_t maxodr, real_t *TT,
     char *FMM_stat,  real_t s,
     real_t dr, real_t dt, real_t dp,
-    char *stat, FMM_STENCIL *stencil);
+    char *stat, FMM_STENCIL *stencil)
+{   
+    if(stat!=NULL) *stat = 0;
+
+    real_t Acoef, Bcoef, Ccoef;
+    Acoef = Bcoef = 0.0;
+    Ccoef = - s*s;
+
+    real_t tarr[5], tarrR[5], tarrT[5], tarrP[5]; // max(maxodr) = 3
+    tarr[0] = tarrR[0] = tarrT[0] = tarrP[0] = TT[idx];
+    size_t odr, odrR, odrT, odrP;
+    odr = odrR = odrT = odrP = 0;
+
+    size_t jdx;
+    size_t i;
+
+    char sgn_r, sgn_t, sgn_p;
+    sgn_r = sgn_t = sgn_p = 0;
+    real_t dif, pos_dif, neg_dif;
+    real_t acoef, bcoef;
+    real_t pos_acoef, neg_acoef, pos_bcoef, neg_bcoef;
+    real_t axis_a[3], axis_b[3];
+    //------------------------------------------- R ---------------------------------------
+    // --------------------------------------- negative -----------------------------------
+    for(odr=0; odr<maxodr; ++odr){
+        if(odr>=ir) break;
+        jdx = idx - (odr+1)*ntp;
+        if(FMM_stat[jdx]!=FMM_ALV) break;
+        tarr[odr+1] = TT[jdx];
+        if(tarr[odr+1] >= TT[jdx+ntp]) break;
+    }
+    get_diff_odr123(odr, tarr, dr, &neg_acoef, &neg_bcoef, &neg_dif);
+    // --------------------------------------- positive -----------------------------------
+    for(odrR=0; odrR<maxodr; ++odrR){
+        if(odrR>=nr-ir-1) break;
+        jdx = idx + (odrR+1)*ntp;
+        if(FMM_stat[jdx]!=FMM_ALV) break;
+        tarrR[odrR+1] = TT[jdx];
+        if(tarrR[odrR+1] >= TT[jdx-ntp]) break;
+    }
+    get_diff_odr123(odrR, tarrR, dr, &pos_acoef, &pos_bcoef, &pos_dif);
+    // compare positive and negative 
+    if(neg_dif < pos_dif){
+        dif = pos_dif;
+        acoef = pos_acoef; // ignore *(-1)
+        bcoef = pos_bcoef; // ignore *(-1)
+        sgn_r = -1;
+    } else {
+        dif = neg_dif;
+        acoef = neg_acoef;
+        bcoef = neg_bcoef;
+        sgn_r = 1;
+        odrR = odr;
+        for(i=0; i<=odrR; tarrR[i]=tarr[i], ++i);
+    }
+    if(dif < 0.0) acoef = bcoef = 0.0;
+    axis_a[0] = acoef;
+    axis_b[0] = bcoef;
+    Acoef += acoef*acoef;
+    Bcoef += 2*acoef*bcoef;
+    Ccoef += bcoef*bcoef;
+
+    
+    //------------------------------------------- T ---------------------------------------
+    // --------------------------------------- negative -----------------------------------
+    for(odr=0; odr<maxodr; ++odr){
+        if(odr>=it) break;
+        jdx = idx - (odr+1)*np;
+        if(FMM_stat[jdx]!=FMM_ALV) break;
+        tarr[odr+1] = TT[jdx];
+        if(tarr[odr+1] >= TT[jdx+np]) break;
+    }
+    get_diff_odr123(odr, tarr, dt, &neg_acoef, &neg_bcoef, &neg_dif);
+    // --------------------------------------- positive -----------------------------------
+    for(odrT=0; odrT<maxodr; ++odrT){
+        if(odrT>=nt-it-1) break;
+        jdx = idx + (odrT+1)*np;
+        if(FMM_stat[jdx]!=FMM_ALV) break;
+        tarrT[odrT+1] = TT[jdx];
+        if(tarrT[odrT+1] >= TT[jdx-np]) break;
+    }
+    get_diff_odr123(odrT, tarrT, dt, &pos_acoef, &pos_bcoef, &pos_dif);
+    // compare positive and negative 
+    if(neg_dif < pos_dif){
+        dif = pos_dif;
+        acoef = pos_acoef; // ignore *(-1)
+        bcoef = pos_bcoef; // ignore *(-1)
+        sgn_t = -1;
+    } else {
+        dif = neg_dif;
+        acoef = neg_acoef;
+        bcoef = neg_bcoef;
+        sgn_t = 1;
+        odrT = odr;
+        for(i=0; i<=odrT; tarrT[i]=tarr[i], ++i);
+    }
+    if(dif < 0.0){
+        acoef = bcoef = 0.0;
+    }
+    axis_a[1] = acoef;
+    axis_b[1] = bcoef;
+    Acoef += acoef*acoef;
+    Bcoef += 2*acoef*bcoef;
+    Ccoef += bcoef*bcoef;
 
 
-void FastMarching(
-    const real_t *rs, size_t nr,
-    const real_t *ts, size_t nt,
-    const real_t *ps, size_t np,
-    real_t rr,  real_t tt, real_t pp,
-    size_t maxodr,  const real_t *Slw,
-    real_t *TT, bool sphcoord,
-    size_t rfgfac, size_t rfgn, bool printbar)
-{
-    // 程序运行开始时间
-    struct timeval begin_t;
-    gettimeofday(&begin_t, NULL);
+    //------------------------------------------- P ---------------------------------------
+    // --------------------------------------- negative -----------------------------------
+    for(odr=0; odr<maxodr; ++odr){
+        if(odr>=ip) break;
+        jdx = idx - (odr+1);
+        if(FMM_stat[jdx]!=FMM_ALV) break;
+        tarr[odr+1] = TT[jdx];
+        if(tarr[odr+1] >= TT[jdx+1]) break;
+    }
+    get_diff_odr123(odr, tarr, dp, &neg_acoef, &neg_bcoef, &neg_dif);
+    // --------------------------------------- positive -----------------------------------
+    for(odrP=0; odrP<maxodr; ++odrP){
+        if(odrP>=np-ip-1) break;
+        jdx = idx + (odrP+1);
+        if(FMM_stat[jdx]!=FMM_ALV) break;
+        tarrP[odrP+1] = TT[jdx];
+        if(tarrP[odrP+1] >= TT[jdx-1]) break;
+    }
+    get_diff_odr123(odrP, tarrP, dp, &pos_acoef, &pos_bcoef, &pos_dif);
+    // compare positive and negative 
+    if(neg_dif < pos_dif){
+        dif = pos_dif;
+        acoef = pos_acoef; // ignore *(-1)
+        bcoef = pos_bcoef; // ignore *(-1)
+        sgn_p = -1;
+    } else {
+        dif = neg_dif;
+        acoef = neg_acoef;
+        bcoef = neg_bcoef;
+        sgn_p = 1;
+        odrP = odr;
+        for(i=0; i<=odrP; tarrP[i]=tarr[i], ++i);
+    }
+    if(dif < 0.0){
+        acoef = bcoef = 0.0;
+    }
+    axis_a[2] = acoef;
+    axis_b[2] = bcoef;
+    Acoef += acoef*acoef;
+    Bcoef += 2*acoef*bcoef;
+    Ccoef += bcoef*bcoef;
+    
 
-    size_t ntp=nt*np;
-    size_t nrtp=nr*ntp;
-    size_t Ndots=nrtp;
 
-    char *FMM_stat = (char *)malloc1d(nrtp, sizeof(char)); // 1 alive, 0 close, -1 far
 
-    size_t heapsize=0, heapcapcity=nr*nt + ntp + nr*np;
-    size_t *psize, *pcap;
-    psize = &heapsize;
-    pcap = &heapcapcity;
-    HEAP_DATA *FMM_data = (HEAP_DATA *)malloc1d(heapcapcity, sizeof(HEAP_DATA));
-    size_t *NroIdx = (size_t *)malloc1d(nrtp, sizeof(size_t));
+    //--------------------------------------------------
+    // solve second-order equation with one unknown
+    // (A*T^2 - B*T + C = 0)
+    real_t jdg = Bcoef*Bcoef - 4*Acoef*Ccoef;
+    if(jdg <= 0.0) jdg = 0.0;
+    if(fabs(Acoef)<1e-10 || fabs(Bcoef)<1e-10){
+        if(stat!=NULL) *stat = -1;
+#if _PRINT_ODR_BUG_ == 1
+        printf("Acoef, Bcoef, Ccoef = %f, %f, %f\n", Acoef, Bcoef, Ccoef);
+        printf("jdg=%f <= 0.0\n", jdg);
+        getchar();
+#endif      
+        return -1.0;
+    }
+        
 
-    // All non-zero value of TT will be treated as efficient value,
-    // and set FMM_CLS
-    bool allzeroTT = true; 
-    for(size_t i=0; i<nrtp; ++i){
-        if(TT[i] == 0.0){
-            TT[i] = 9.9e30;// init FAR Traveltime
-            FMM_stat[i] = FMM_FAR;
-        } else {
-            FMM_data = HeapPush(FMM_data, psize, pcap, i, NroIdx, TT);
-            FMM_stat[i] = FMM_CLS;
-
-            Ndots--;
-            allzeroTT = false;
+    bool clipped = jdg == 0.0;
+    jdg = sqrt(jdg);
+#if _PRINT_ODR_BUG_ == 1
+    {
+    printf("Acoef, Bcoef, Ccoef = %f, %f, %f\n", Acoef, Bcoef, Ccoef);
+    printf("res=%f\n", (Bcoef + jdg)/(2*Acoef));
+    // getchar();
+    }
+#endif
+    real_t result = (Bcoef + jdg)/(2.0*Acoef);
+    if(stencil != NULL){
+        // 对选定的差分模板作隐式求导，判别式截断分支单独求导
+        const size_t orders[3] = {odrR, odrT, odrP};
+        const size_t strides[3] = {ntp, np, 1};
+        const int signs[3] = {sgn_r, sgn_t, sgn_p};
+        const real_t steps[3] = {dr, dt, dp};
+        const real_t bweights[3][3] = {{1.0, 0.0, 0.0}, {2.0, -0.5, 0.0}, {3.0, -1.5, 1.0/3.0}};
+        real_t denom = Acoef*result - Bcoef/2.0;
+        *stencil = (FMM_STENCIL){0};
+        stencil->slw_weight = clipped ? 0.0 : s/denom;
+        for(size_t axis=0; axis<3; ++axis){
+            if(axis_a[axis] == 0.0){
+                continue;
+            }
+            real_t factor = clipped ? axis_a[axis]/Acoef : (axis_a[axis]*result-axis_b[axis])/denom;
+            for(size_t k=0; k<orders[axis]; ++k){
+                size_t offset = (k+1)*strides[axis];
+                size_t parent = signs[axis] > 0 ? idx-offset : idx+offset;
+                size_t n = stencil->count++;
+                stencil->parent[n] = parent;
+                stencil->weight[n] = factor*bweights[orders[axis]-1][k]/steps[axis];
+            }
         }
     }
+    return result;
 
-
-    // if all zero in TT, then use rr, tt, pp
-    if(allzeroTT){
-        if(rfgfac>1 && rfgn>=1){
-            FMM_data = init_source_TT_refinegrid(
-                rs, nr, ts, nt, ps, np,
-                rr, tt, pp,
-                maxodr, Slw, TT, 
-                FMM_stat, sphcoord,
-                rfgfac, rfgn, printbar,
-                FMM_data, psize, pcap, NroIdx, &Ndots);
-        } else {
-            FMM_data = init_source_TT(
-            rs, nr, ts, nt, ps, np, 
-            rr, tt, pp,
-            Slw, TT, 
-            FMM_stat, sphcoord,
-            FMM_data, psize, pcap, NroIdx, &Ndots); 
-        }
-    }
-     
-    // print_FMM_HEAP(FMM_data, *psize, nr, nt, np, NroIdx, TT, NULL, NULL, NULL);
-
-    FMM_data = FastMarching_with_initial(
-        rs, nr, 
-        ts, nt, 
-        ps, np,
-        maxodr, Slw, TT,
-        FMM_stat, sphcoord, NULL, printbar,
-        FMM_data, psize, pcap, NroIdx, &Ndots);
-
-    // printf("done, Ndots=%d, size=%d\n", Ndots, *psize);
-    free(FMM_data);
-    free(FMM_stat);
-    free(NroIdx);
-
-
-    // 程序运行结束时间
-    struct timeval end_t;
-    gettimeofday(&end_t, NULL);
-    if(printbar) printf("Runtime: %.3f s\n", (end_t.tv_sec - begin_t.tv_sec) + (end_t.tv_usec - begin_t.tv_usec) / 1e6);
-    fflush(stdout);
-}
-
-
-
-
-HEAP_DATA * FastMarching_with_initial(
-    const real_t *rs, size_t nr,
-    const real_t *ts, size_t nt,
-    const real_t *ps, size_t np,
-    size_t maxodr,  const real_t *Slw, real_t *TT,
-    char *FMM_stat, bool sphcoord, bool *edgeStop, bool printbar,
-    HEAP_DATA *FMM_data, size_t *psize, size_t *pcap, size_t *NroIdx, size_t *pNdots)
-{
-    return FastMarching_with_initial_record(
-        rs, nr, ts, nt, ps, np, maxodr, Slw, TT, FMM_stat, sphcoord, edgeStop, printbar,
-        FMM_data, psize, pcap, NroIdx, pNdots, NULL);
 }
 
 
 /**
- * 推进 FMM 波前，可选记录局部导数与接受顺序
+ * 推进 FMM 波前，可选记录局部导数与接受顺序，并在指定节点定值后停止
  *
  * @copydetails FastMarching_with_initial
- * @param record   (inout)非NULL时记录各节点最终采用的更新关系
+ * @param record   (inout)更新关系、接受顺序和提前停止所需的节点
  */
 static HEAP_DATA * FastMarching_with_initial_record(
     const real_t *rs, size_t nr,
@@ -206,9 +307,11 @@ static HEAP_DATA * FastMarching_with_initial_record(
     real_t *pt;
     char *pstat;
 
-    // 打印进度条时每隔print_interv打印一次
-    size_t size_bak = nr*ntp;
-    size_t last_barpercent = 0, barpercent;
+    // 接收点提前停止时按待定值的目标节点计数，完整场按已定值网格节点计数
+    bool live_bar = printbar && isatty(STDOUT_FILENO);
+    size_t targets = record != NULL ? record->pending : 0;
+    size_t grid_size = nr*ntp;
+    size_t last_percent = 0;
 
     // printf("loop start, size=%d\n", *psize );
     char travt_stat;
@@ -220,8 +323,15 @@ static HEAP_DATA * FastMarching_with_initial_record(
         popdata = HeapPop(FMM_data, psize, NroIdx, TT);
         idx0 = popdata;
         FMM_stat[idx0] = FMM_ALV;
-        if(record != NULL && !record->fixed[idx0]){
-            record->order[record->count++] = idx0;
+        if(record != NULL && record->rank[idx0] != 1){
+            record->order[record->count] = idx0;
+            record->rank[idx0] = record->count++ + 2;
+        }
+        // 最后一个目标节点也要记入回传顺序，可跳过它对下游节点的更新
+        if(record != NULL && record->targets != NULL && record->targets[idx0]){
+            if(--record->pending == 0){
+                break;
+            }
         }
 
         unravel_index(idx0, ntp, np, &ir0, &it0, &ip0);
@@ -339,22 +449,126 @@ static HEAP_DATA * FastMarching_with_initial_record(
         } 
 
 
-        // 打印进度条 
-        barpercent = 100.0 - (real_t)(*pNdots) / (real_t)(size_bak) * 100.0;
-        if(printbar && barpercent != last_barpercent){
-            printprogressBar("Fast Marching...  ", barpercent);
-            // printf("\npNdots=%zu, barpercent=%d, size_bak=%d\n", *pNdots, barpercent, size_bak);
-            last_barpercent = barpercent;
+        if(live_bar){
+            size_t accepted = record != NULL ? record->count + record->nsource : grid_size - *pNdots - *psize;
+            size_t percent = targets ? (size_t)(100.0*(targets - record->pending)/targets) : (size_t)(100.0*accepted/grid_size);
+            if(percent != last_percent && percent < 100){
+                printprogressBar(targets ? "Receiver target nodes " : "Accepted grid nodes ", percent);
+                last_percent = percent;
+            }
         }
-
     }
-
+    if(live_bar && last_percent){
+        fputs("\r\033[K", stdout);
+    }
 
     return FMM_data;
 }
 
 
+void FastMarching(
+    const real_t *rs, size_t nr,
+    const real_t *ts, size_t nt,
+    const real_t *ps, size_t np,
+    real_t rr,  real_t tt, real_t pp,
+    size_t maxodr,  const real_t *Slw,
+    real_t *TT, bool sphcoord,
+    size_t rfgfac, size_t rfgn, bool printbar)
+{
+    double started = printbar ? omp_get_wtime() : 0.0;
+    if(printbar){
+        printf("FMM forward: full traveltime field (%zu grid nodes)\n", nr*nt*np);
+        fflush(stdout);
+    }
 
+    size_t ntp=nt*np;
+    size_t nrtp=nr*ntp;
+    size_t Ndots=nrtp;
+
+    char *FMM_stat = (char *)malloc1d(nrtp, sizeof(char)); // 1 alive, 0 close, -1 far
+
+    size_t heapsize=0, heapcapcity=nr*nt + ntp + nr*np;
+    size_t *psize, *pcap;
+    psize = &heapsize;
+    pcap = &heapcapcity;
+    HEAP_DATA *FMM_data = (HEAP_DATA *)malloc1d(heapcapcity, sizeof(HEAP_DATA));
+    size_t *NroIdx = (size_t *)malloc1d(nrtp, sizeof(size_t));
+
+    // All non-zero value of TT will be treated as efficient value,
+    // and set FMM_CLS
+    bool allzeroTT = true; 
+    for(size_t i=0; i<nrtp; ++i){
+        if(TT[i] == 0.0){
+            TT[i] = 9.9e30;// init FAR Traveltime
+            FMM_stat[i] = FMM_FAR;
+        } else {
+            FMM_data = HeapPush(FMM_data, psize, pcap, i, NroIdx, TT);
+            FMM_stat[i] = FMM_CLS;
+
+            Ndots--;
+            allzeroTT = false;
+        }
+    }
+
+
+    // if all zero in TT, then use rr, tt, pp
+    if(allzeroTT){
+        if(rfgfac>1 && rfgn>=1){
+            FMM_data = init_source_TT_refinegrid(
+                rs, nr, ts, nt, ps, np,
+                rr, tt, pp,
+                maxodr, Slw, TT, 
+                FMM_stat, sphcoord,
+                rfgfac, rfgn, printbar,
+                FMM_data, psize, pcap, NroIdx, &Ndots);
+        } else {
+            FMM_data = init_source_TT(
+            rs, nr, ts, nt, ps, np, 
+            rr, tt, pp,
+            Slw, TT, 
+            FMM_stat, sphcoord,
+            FMM_data, psize, pcap, NroIdx, &Ndots); 
+        }
+    }
+     
+    // print_FMM_HEAP(FMM_data, *psize, nr, nt, np, NroIdx, TT, NULL, NULL, NULL);
+
+    FMM_data = FastMarching_with_initial(
+        rs, nr, 
+        ts, nt, 
+        ps, np,
+        maxodr, Slw, TT,
+        FMM_stat, sphcoord, NULL, printbar,
+        FMM_data, psize, pcap, NroIdx, &Ndots);
+
+    // printf("done, Ndots=%d, size=%d\n", Ndots, *psize);
+    free(FMM_data);
+    free(FMM_stat);
+    free(NroIdx);
+
+
+    if(printbar){
+        char duration[32];
+        printf("FMM forward finished in %s\n", format_elapsed(started, duration));
+        fflush(stdout);
+    }
+}
+
+
+
+
+HEAP_DATA * FastMarching_with_initial(
+    const real_t *rs, size_t nr,
+    const real_t *ts, size_t nt,
+    const real_t *ps, size_t np,
+    size_t maxodr,  const real_t *Slw, real_t *TT,
+    char *FMM_stat, bool sphcoord, bool *edgeStop, bool printbar,
+    HEAP_DATA *FMM_data, size_t *psize, size_t *pcap, size_t *NroIdx, size_t *pNdots)
+{
+    return FastMarching_with_initial_record(
+        rs, nr, ts, nt, ps, np, maxodr, Slw, TT, FMM_stat, sphcoord, edgeStop, printbar,
+        FMM_data, psize, pcap, NroIdx, pNdots, NULL);
+}
 
 
 HEAP_DATA * init_source_TT(
@@ -703,227 +917,6 @@ real_t get_neighbour_travt(
 
 
 /**
- * 求解局部程函方程，并对实际采用的差分模板求导
- *
- * @copydetails get_neighbour_travt
- * @param stencil   (out)非NULL时返回上游走时导数及当前慢度导数
- */
-static real_t get_neighbour_travt_record(
-    size_t nr, size_t nt, size_t np, size_t ntp,
-    size_t ir, size_t it, size_t ip, size_t idx,
-    size_t maxodr, real_t *TT,
-    char *FMM_stat,  real_t s,
-    real_t dr, real_t dt, real_t dp,
-    char *stat, FMM_STENCIL *stencil)
-{   
-    if(stat!=NULL) *stat = 0;
-
-    real_t Acoef, Bcoef, Ccoef;
-    Acoef = Bcoef = 0.0;
-    Ccoef = - s*s;
-
-    real_t tarr[5], tarrR[5], tarrT[5], tarrP[5]; // max(maxodr) = 3
-    tarr[0] = tarrR[0] = tarrT[0] = tarrP[0] = TT[idx];
-    size_t odr, odrR, odrT, odrP;
-    odr = odrR = odrT = odrP = 0;
-
-    size_t jdx;
-    size_t i;
-
-    char sgn_r, sgn_t, sgn_p;
-    sgn_r = sgn_t = sgn_p = 0;
-    real_t dif, pos_dif, neg_dif;
-    real_t acoef, bcoef;
-    real_t pos_acoef, neg_acoef, pos_bcoef, neg_bcoef;
-    real_t axis_a[3], axis_b[3];
-    //------------------------------------------- R ---------------------------------------
-    // --------------------------------------- negative -----------------------------------
-    for(odr=0; odr<maxodr; ++odr){
-        if(odr>=ir) break;
-        jdx = idx - (odr+1)*ntp;
-        if(FMM_stat[jdx]!=FMM_ALV) break;
-        tarr[odr+1] = TT[jdx];
-        if(tarr[odr+1] >= TT[jdx+ntp]) break;
-    }
-    get_diff_odr123(odr, tarr, dr, &neg_acoef, &neg_bcoef, &neg_dif);
-    // --------------------------------------- positive -----------------------------------
-    for(odrR=0; odrR<maxodr; ++odrR){
-        if(odrR>=nr-ir-1) break;
-        jdx = idx + (odrR+1)*ntp;
-        if(FMM_stat[jdx]!=FMM_ALV) break;
-        tarrR[odrR+1] = TT[jdx];
-        if(tarrR[odrR+1] >= TT[jdx-ntp]) break;
-    }
-    get_diff_odr123(odrR, tarrR, dr, &pos_acoef, &pos_bcoef, &pos_dif);
-    // compare positive and negative 
-    if(neg_dif < pos_dif){
-        dif = pos_dif;
-        acoef = pos_acoef; // ignore *(-1)
-        bcoef = pos_bcoef; // ignore *(-1)
-        sgn_r = -1;
-    } else {
-        dif = neg_dif;
-        acoef = neg_acoef;
-        bcoef = neg_bcoef;
-        sgn_r = 1;
-        odrR = odr;
-        for(i=0; i<=odrR; tarrR[i]=tarr[i], ++i);
-    }
-    if(dif < 0.0) acoef = bcoef = 0.0;
-    axis_a[0] = acoef;
-    axis_b[0] = bcoef;
-    Acoef += acoef*acoef;
-    Bcoef += 2*acoef*bcoef;
-    Ccoef += bcoef*bcoef;
-
-    
-    //------------------------------------------- T ---------------------------------------
-    // --------------------------------------- negative -----------------------------------
-    for(odr=0; odr<maxodr; ++odr){
-        if(odr>=it) break;
-        jdx = idx - (odr+1)*np;
-        if(FMM_stat[jdx]!=FMM_ALV) break;
-        tarr[odr+1] = TT[jdx];
-        if(tarr[odr+1] >= TT[jdx+np]) break;
-    }
-    get_diff_odr123(odr, tarr, dt, &neg_acoef, &neg_bcoef, &neg_dif);
-    // --------------------------------------- positive -----------------------------------
-    for(odrT=0; odrT<maxodr; ++odrT){
-        if(odrT>=nt-it-1) break;
-        jdx = idx + (odrT+1)*np;
-        if(FMM_stat[jdx]!=FMM_ALV) break;
-        tarrT[odrT+1] = TT[jdx];
-        if(tarrT[odrT+1] >= TT[jdx-np]) break;
-    }
-    get_diff_odr123(odrT, tarrT, dt, &pos_acoef, &pos_bcoef, &pos_dif);
-    // compare positive and negative 
-    if(neg_dif < pos_dif){
-        dif = pos_dif;
-        acoef = pos_acoef; // ignore *(-1)
-        bcoef = pos_bcoef; // ignore *(-1)
-        sgn_t = -1;
-    } else {
-        dif = neg_dif;
-        acoef = neg_acoef;
-        bcoef = neg_bcoef;
-        sgn_t = 1;
-        odrT = odr;
-        for(i=0; i<=odrT; tarrT[i]=tarr[i], ++i);
-    }
-    if(dif < 0.0){
-        acoef = bcoef = 0.0;
-    }
-    axis_a[1] = acoef;
-    axis_b[1] = bcoef;
-    Acoef += acoef*acoef;
-    Bcoef += 2*acoef*bcoef;
-    Ccoef += bcoef*bcoef;
-
-
-    //------------------------------------------- P ---------------------------------------
-    // --------------------------------------- negative -----------------------------------
-    for(odr=0; odr<maxodr; ++odr){
-        if(odr>=ip) break;
-        jdx = idx - (odr+1);
-        if(FMM_stat[jdx]!=FMM_ALV) break;
-        tarr[odr+1] = TT[jdx];
-        if(tarr[odr+1] >= TT[jdx+1]) break;
-    }
-    get_diff_odr123(odr, tarr, dp, &neg_acoef, &neg_bcoef, &neg_dif);
-    // --------------------------------------- positive -----------------------------------
-    for(odrP=0; odrP<maxodr; ++odrP){
-        if(odrP>=np-ip-1) break;
-        jdx = idx + (odrP+1);
-        if(FMM_stat[jdx]!=FMM_ALV) break;
-        tarrP[odrP+1] = TT[jdx];
-        if(tarrP[odrP+1] >= TT[jdx-1]) break;
-    }
-    get_diff_odr123(odrP, tarrP, dp, &pos_acoef, &pos_bcoef, &pos_dif);
-    // compare positive and negative 
-    if(neg_dif < pos_dif){
-        dif = pos_dif;
-        acoef = pos_acoef; // ignore *(-1)
-        bcoef = pos_bcoef; // ignore *(-1)
-        sgn_p = -1;
-    } else {
-        dif = neg_dif;
-        acoef = neg_acoef;
-        bcoef = neg_bcoef;
-        sgn_p = 1;
-        odrP = odr;
-        for(i=0; i<=odrP; tarrP[i]=tarr[i], ++i);
-    }
-    if(dif < 0.0){
-        acoef = bcoef = 0.0;
-    }
-    axis_a[2] = acoef;
-    axis_b[2] = bcoef;
-    Acoef += acoef*acoef;
-    Bcoef += 2*acoef*bcoef;
-    Ccoef += bcoef*bcoef;
-    
-
-
-
-    //--------------------------------------------------
-    // solve second-order equation with one unknown
-    // (A*T^2 - B*T + C = 0)
-    real_t jdg = Bcoef*Bcoef - 4*Acoef*Ccoef;
-    if(jdg <= 0.0) jdg = 0.0;
-    if(fabs(Acoef)<1e-10 || fabs(Bcoef)<1e-10){
-        if(stat!=NULL) *stat = -1;
-#if _PRINT_ODR_BUG_ == 1
-        printf("Acoef, Bcoef, Ccoef = %f, %f, %f\n", Acoef, Bcoef, Ccoef);
-        printf("jdg=%f <= 0.0\n", jdg);
-        getchar();
-#endif      
-        return -1.0;
-    }
-        
-
-    bool clipped = jdg == 0.0;
-    jdg = sqrt(jdg);
-#if _PRINT_ODR_BUG_ == 1
-    {
-    printf("Acoef, Bcoef, Ccoef = %f, %f, %f\n", Acoef, Bcoef, Ccoef);
-    printf("res=%f\n", (Bcoef + jdg)/(2*Acoef));
-    // getchar();
-    }
-#endif
-    real_t result = (Bcoef + jdg)/(2.0*Acoef);
-    if(stencil != NULL){
-        // 对选定的差分模板作隐式求导，判别式截断分支单独求导
-        const size_t orders[3] = {odrR, odrT, odrP};
-        const size_t strides[3] = {ntp, np, 1};
-        const int signs[3] = {sgn_r, sgn_t, sgn_p};
-        const real_t steps[3] = {dr, dt, dp};
-        const real_t bweights[3][3] = {{1.0, 0.0, 0.0}, {2.0, -0.5, 0.0}, {3.0, -1.5, 1.0/3.0}};
-        real_t denom = Acoef*result - Bcoef/2.0;
-        *stencil = (FMM_STENCIL){0};
-        stencil->slw_weight = clipped ? 0.0 : s/denom;
-        for(size_t axis=0; axis<3; ++axis){
-            if(axis_a[axis] == 0.0){
-                continue;
-            }
-            real_t factor = clipped ? axis_a[axis]/Acoef : (axis_a[axis]*result-axis_b[axis])/denom;
-            for(size_t k=0; k<orders[axis]; ++k){
-                size_t offset = (k+1)*strides[axis];
-                size_t parent = signs[axis] > 0 ? idx-offset : idx+offset;
-                size_t n = stencil->count++;
-                stencil->parent[n] = parent;
-                stencil->weight[n] = factor*bweights[orders[axis]-1][k]/steps[axis];
-            }
-        }
-    }
-    return result;
-
-}
-
-
-
-
-
-/**
  * 计算坐标点到震源的距离，球坐标使用弦长
  *
  * @param r          (in)节点维度1坐标
@@ -973,12 +966,21 @@ static void scatter_interpolation(
     }
 }
 
-int FastMarching_adjoint(
+int FastMarching_record(
     const real_t *rs, size_t nr, const real_t *ts, size_t nt, const real_t *ps, size_t np,
     real_t rr, real_t tt, real_t pp, size_t maxodr, const real_t *Slw,
-    const real_t *receivers, const real_t *observed, const real_t *weights, size_t nrec,
-    real_t *TT, real_t *Adj, bool sphcoord, bool printbar)
+    const real_t *receivers, size_t nrec, real_t *TT, bool sphcoord, bool printbar, bool earlystopping, FMM_RECORD **result)
 {
+    double started = printbar ? omp_get_wtime() : 0.0;
+    if(printbar){
+        if(earlystopping && nrec){
+            printf("FMM forward: stop when interpolation nodes for %zu receiver%s are accepted\n", nrec, nrec == 1 ? "" : "s");
+        } else {
+            printf("FMM forward: full traveltime field (%zu grid nodes)\n", nr*nt*np);
+        }
+        fflush(stdout);
+    }
+
     size_t ntp = nt*np;
     size_t n = nr*ntp;
     size_t remaining = n;
@@ -987,11 +989,20 @@ int FastMarching_adjoint(
     char *state = malloc1d(n, sizeof(char));
     size_t *heapindex = malloc1d(n, sizeof(size_t));
     HEAP_DATA *heap = malloc1d(heapcapacity, sizeof(HEAP_DATA));
-    FMM_RECORD record = {
-        .nodes = malloc1d(n, sizeof(FMM_STENCIL)),
-        .order = malloc1d(n, sizeof(size_t)),
-        .fixed = malloc1d(n, sizeof(bool))
+    // 记录及数组位于同一块内存，节点模板和索引之后对齐走时伴随工作数组
+    size_t index_end = sizeof(FMM_RECORD) + n * (sizeof(FMM_STENCIL) + 2 * sizeof(size_t));
+    size_t alignment = __alignof__(real_t);
+    size_t work_offset = ((index_end + alignment - 1) / alignment) * alignment;
+    FMM_RECORD *record = malloc1d(1, work_offset + n * sizeof(real_t));
+    FMM_STENCIL *nodes = (FMM_STENCIL *)(record + 1);
+    size_t *order = (size_t *)(nodes + n);
+    real_t *time_adjoint = (real_t *)((char *)record + work_offset);
+    *record = (FMM_RECORD){
+        .axes = {rs, ts, ps}, .shape = {nr, nt, np}, .ntp = ntp, .size = n, .times = TT,
+        .nodes = nodes, .order = order, .rank = order + n, .time_adjoint = time_adjoint,
+        .targets = earlystopping && nrec > 0 ? malloc1d(n, sizeof(bool)) : NULL
     };
+    memset(time_adjoint, 0, n * sizeof(*time_adjoint));
 
     real_t dr = nr > 1 ? rs[1]-rs[0] : 1.0;
     real_t dt = nt > 1 ? ts[1]-ts[0] : 1.0;
@@ -999,22 +1010,27 @@ int FastMarching_adjoint(
     int status = 0;
 
     // 插值源点慢度并初始化走时
-    size_t source_indices[6];
-    real_t source_weights[2][2][2];
     real_t source_slowness = trilinear_one_ravel(
         rs, nr, ts, nt, ps, np, ntp, Slw, rr, tt, pp, false,
-        NULL, NULL, NULL, source_indices, source_weights);
+        NULL, NULL, NULL, record->source_indices, record->source_weights);
     for(size_t i=0; i<n; ++i){
         size_t ir, it, ip;
         unravel_index(i, ntp, np, &ir, &it, &ip);
-        real_t distance = source_distance(rs[ir], ts[it], ps[ip], rr, tt, pp, sphcoord);
-        record.fixed[i] = (nr == 1 || fabs((rs[ir]-rr)/dr) <= 1.0+1e-12) &&
-                          (nt == 1 || fabs((ts[it]-tt)/dt) <= 1.0+1e-12) &&
-                          (np == 1 || fabs((ps[ip]-pp)/dp) <= 1.0+1e-12);
-        state[i] = record.fixed[i] ? FMM_ALV : FMM_FAR;
-        TT[i] = record.fixed[i] ? distance*source_slowness : 9.9e30;
-        Adj[i] = 0.0;
-        if(record.fixed[i]){
+        bool fixed = (nr == 1 || fabs((rs[ir]-rr)/dr) <= 1.0+1e-12) &&
+                     (nt == 1 || fabs((ts[it]-tt)/dt) <= 1.0+1e-12) &&
+                     (np == 1 || fabs((ps[ip]-pp)/dp) <= 1.0+1e-12);
+        record->rank[i] = fixed ? 1 : 0;
+        state[i] = fixed ? FMM_ALV : FMM_FAR;
+        TT[i] = 9.9e30;
+        if(record->targets != NULL){
+            record->targets[i] = false;
+        }
+        if(fixed){
+            real_t distance = source_distance(rs[ir], ts[it], ps[ip], rr, tt, pp, sphcoord);
+            // 初值节点无需参与接受顺序，距离直接记录为源点慢度偏导
+            record->order[n - 1 - record->nsource++] = i;
+            record->nodes[i].slw_weight = distance;
+            TT[i] = distance * source_slowness;
             if((nr > 1 && (ir == 0 || ir == nr-1)) ||
                (nt > 1 && (it == 0 || it == nt-1)) ||
                (np > 1 && (ip == 0 || ip == np-1))){
@@ -1025,57 +1041,154 @@ int FastMarching_adjoint(
         }
     }
 
-    heap = FastMarching_with_initial_record(
-        rs, nr, ts, nt, ps, np, maxodr, Slw, TT, state, sphcoord, NULL, printbar,
-        heap, &heapsize, &heapcapacity, heapindex, &remaining, &record);
-
-    real_t *time_adjoint = malloc1d(n, sizeof(real_t));
-    for(size_t i=0; i<n; ++i){
-        time_adjoint[i] = 0.0;
+    // 保留接收点所在单元的全部顶点，使零权重顶点也能参与常规走时插值
+    if(record->targets != NULL){
+        for(size_t i=0; i<nrec; ++i){
+            size_t indices[6];
+            // 接收点位于网格上边界时，使用边界内侧的单元
+            trilinear_one_fac(rs, nr, ts, nt, ps, np, receivers[3*i], receivers[3*i+1], receivers[3*i+2], true, indices, NULL);
+            for(size_t ir=0; ir<2; ++ir){
+                for(size_t it=0; it<2; ++it){
+                    for(size_t ip=0; ip<2; ++ip){
+                        size_t idx = indices[ir]*ntp + indices[2+it]*np + indices[4+ip];
+                        if(record->rank[idx] == 0 && !record->targets[idx]){
+                            record->targets[idx] = true;
+                            ++record->pending;
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // 观测走时与残差注入使用相同插值算子，不作网格体积归一化
+    if(record->targets == NULL || record->pending > 0){
+        heap = FastMarching_with_initial_record(
+            rs, nr, ts, nt, ps, np, maxodr, Slw, TT, state, sphcoord, NULL, printbar,
+            heap, &heapsize, &heapcapacity, heapindex, &remaining, record);
+    }
+
+    if(record->targets != NULL){
+        for(size_t i=0; i<n; ++i){
+            if(record->rank[i] == 0){
+                TT[i] = NAN;
+            }
+        }
+    }
+    if(printbar){
+        char duration[32];
+        printf("FMM forward finished in %s, %zu/%zu grid nodes accepted\n", format_elapsed(started, duration), record->count + record->nsource, n);
+        fflush(stdout);
+    }
+
+    free(record->targets);
+    record->targets = NULL;
+    free(state);
+    free(heapindex);
+    free(heap);
+    *result = record;
+    return status;
+}
+
+
+bool FastMarching_adjoint_from_record(FMM_RECORD *record, const real_t *receivers, const real_t *observed,
+    const real_t *weights, size_t nrec, real_t *predicted, real_t *Adj)
+{
+    memset(Adj, 0, record->size * sizeof(*Adj));
+    if(nrec == 0){
+        return true;
+    }
+    real_t *time_adjoint = record->time_adjoint;
+    size_t last_rank = 1;
+
+    // 求预测值及接收点注入，记录回传需要遍历的最后一个定值节点
     for(size_t i=0; i<nrec; ++i){
         size_t indices[6];
         real_t factors[2][2][2];
-        real_t predicted = trilinear_one_ravel(
-            rs, nr, ts, nt, ps, np, ntp, TT, receivers[3*i], receivers[3*i+1], receivers[3*i+2], false,
-            NULL, NULL, NULL, indices, factors);
-        real_t residual = predicted-observed[i];
-        scatter_interpolation(indices, factors, ntp, np, weights != NULL ? weights[i]*residual : residual, time_adjoint);
+        trilinear_one_fac(record->axes[0], record->shape[0], record->axes[1], record->shape[1],
+            record->axes[2], record->shape[2], receivers[3*i], receivers[3*i+1], receivers[3*i+2], false, indices, factors);
+
+        for(size_t ir=0; ir<2; ++ir){
+            for(size_t it=0; it<2; ++it){
+                for(size_t ip=0; ip<2; ++ip){
+                    size_t j = indices[ir]*record->ntp + indices[2+it]*record->shape[2] + indices[4+ip];
+                    size_t rank = record->rank[j];
+                    if(rank == 0){
+                        memset(time_adjoint, 0, record->size * sizeof(*Adj));
+                        return false;
+                    }
+                    if(factors[ir][it][ip] != 0.0 && rank > last_rank){
+                        last_rank = rank;
+                    }
+                }
+            }
+        }
+        real_t arrival = trilinear_one_Idx_ravel(indices, factors, record->times,
+            record->shape[0], record->shape[1], record->shape[2], record->ntp, NULL, NULL, NULL);
+        if(predicted != NULL){
+            predicted[i] = arrival;
+        }
+        real_t injection = observed != NULL ? arrival - observed[i] : 1.0;
+        if(weights != NULL){
+            injection *= weights[i];
+        }
+        scatter_interpolation(indices, factors, record->ntp, record->shape[2], injection, time_adjoint);
     }
 
-    // 上游节点已在正演中固定，按接受顺序反向累加即可，无需再次使用堆
-    for(size_t k=record.count; k>0; --k){
-        size_t i = record.order[k-1];
-        const FMM_STENCIL *node = record.nodes+i;
+    // 上游节点已在正演中固定，按接受顺序回传，跳过无贡献的模板
+    for(size_t k=last_rank-1; k>0; --k){
+        size_t i = record->order[k-1];
         real_t value = time_adjoint[i];
-        Adj[i] += value*node->slw_weight;
+        if(value == 0.0){
+            continue;
+        }
+        time_adjoint[i] = 0.0;
+        const FMM_STENCIL *node = record->nodes+i;
+        Adj[i] = value*node->slw_weight;
         for(size_t j=0; j<node->count; ++j){
             time_adjoint[node->parent[j]] += value*node->weight[j];
         }
     }
 
-    // 累加解析初值的慢度导数，并按插值权重回传
+    // 解析初值的走时依赖源点慢度，按源点插值权重回传
     real_t source_adjoint = 0.0;
-    for(size_t i=0; i<n; ++i){
-        if(record.fixed[i]){
-            size_t ir, it, ip;
-            unravel_index(i, ntp, np, &ir, &it, &ip);
-            real_t distance = source_distance(rs[ir], ts[it], ps[ip], rr, tt, pp, sphcoord);
-            source_adjoint += time_adjoint[i]*distance;
-        }
+    for(size_t j=0; j<record->nsource; ++j){
+        size_t i = record->order[record->size - 1 - j];
+        source_adjoint += time_adjoint[i]*record->nodes[i].slw_weight;
+        time_adjoint[i] = 0.0;
     }
-    scatter_interpolation(source_indices, source_weights, ntp, np, source_adjoint, Adj);
-    free(time_adjoint);
+    scatter_interpolation(record->source_indices, record->source_weights, record->ntp, record->shape[2], source_adjoint, Adj);
+    return true;
+}
 
-    free(record.nodes);
-    free(record.order);
-    free(record.fixed);
-    free(state);
-    free(heapindex);
-    free(heap);
-    return status;
+
+int FastMarching_adjoint(
+    const real_t *rs, size_t nr, const real_t *ts, size_t nt, const real_t *ps, size_t np,
+    real_t rr, real_t tt, real_t pp, size_t maxodr, const real_t *Slw,
+    const real_t *receivers, const real_t *observed, const real_t *weights, size_t nrec,
+    real_t *TT, real_t *Adj, bool sphcoord, bool printbar, bool earlystopping)
+{
+    FMM_RECORD *record;
+    int status = FastMarching_record(rs, nr, ts, nt, ps, np, rr, tt, pp, maxodr, Slw,
+        receivers, nrec, TT, sphcoord, printbar, earlystopping, &record);
+    double started = printbar ? omp_get_wtime() : 0.0;
+    if(printbar && nrec){
+        printf("Adjoint: reusing the forward field for %zu receiver%s in one sweep\n", nrec, nrec == 1 ? "" : "s");
+        fflush(stdout);
+    }
+    bool available = FastMarching_adjoint_from_record(record, receivers, observed, weights, nrec, NULL, Adj);
+    if(printbar){
+        if(!nrec){
+            puts("No receivers: returning a zero gradient");
+        } else if(available){
+            char duration[32];
+            printf("Adjoint finished in %s\n", format_elapsed(started, duration));
+        } else {
+            puts("Adjoint unavailable: receiver interpolation nodes were not reached");
+        }
+        fflush(stdout);
+    }
+    free(record);
+    return available ? status : -1;
 }
 
 

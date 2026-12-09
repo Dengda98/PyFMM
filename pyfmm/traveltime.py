@@ -357,7 +357,7 @@ def travel_time_source_adjoint(
     xarr: np.ndarray, yarr: np.ndarray, zarr: np.ndarray, slw: np.ndarray,
     rcvlocs: np.ndarray, observed_tt: np.ndarray,
     maxodr: int = 2, sphcoord: bool = False,
-    weights: np.ndarray = None, printbar: bool = False):
+    weights: np.ndarray = None, printbar: bool = False, earlystopping: bool = False):
     r'''
         使用 FMM 计算走时场及加权走时平方误差对慢度的梯度
 
@@ -373,8 +373,10 @@ def travel_time_source_adjoint(
         :param        maxodr:    最大差分阶数，取1、2或3
         :param      sphcoord:    是否使用球坐标系
         :param       weights:    非负观测权重，默认全部为1
-        :param      printbar:    是否打印进度条
-        :return:    (走时场, 慢度梯度)，形状均与 slw 相同
+        :param      printbar:    是否报告正演范围、定值节点数及伴随耗时，在终端中同时显示传播进度
+        :param earlystopping:    是否在所有接收点的插值节点定值后停止正向传播，默认为 False
+                                  没有接收点时始终计算完整走时场
+        :return:    (走时场, 慢度梯度)，形状均与 slw 相同，未定值节点的走时为 NaN
     '''
     axes = [np.ascontiguousarray(axis, dtype=np.float64) for axis in (xarr, yarr, zarr)]
     for name, axis in zip(('xarr', 'yarr', 'zarr'), axes):
@@ -423,7 +425,9 @@ def travel_time_source_adjoint(
         pointer(axes[2]), axes[2].size,
         *source, int(maxodr), pointer(slow),
         pointer(receivers), pointer(observed), pointer(obs_weights), observed.size,
-        pointer(traveltime), pointer(adjoint), bool(sphcoord), bool(printbar))
+        pointer(traveltime), pointer(adjoint), bool(sphcoord), bool(printbar), bool(earlystopping))
+    if status < 0:
+        raise RuntimeError("Receiver interpolation nodes were not reached by the recorded wavefront.")
     if status == 1:
         warnings.warn("The analytical source region touches the grid boundary; using the source nodes inside the domain.",
                       RuntimeWarning, stacklevel=2)
