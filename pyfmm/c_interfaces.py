@@ -8,7 +8,7 @@
 """
 
 import os
-from ctypes import POINTER, c_bool, c_double, c_int, c_size_t, cdll
+from ctypes import POINTER, c_bool, c_double, c_int, c_size_t, c_void_p, cdll
 
 REAL = c_double
 PREAL = POINTER(REAL)
@@ -90,5 +90,23 @@ C_FastMarching_adjoint.argtypes = [
     REAL, REAL, REAL,
     c_size_t, PREAL,
     PREAL, PREAL, PREAL, c_size_t,
-    PREAL, PREAL, c_bool, c_bool
+    PREAL, PREAL, c_bool, c_bool, c_bool
 ]
+
+
+C_FastMarching_record = libfmm.FastMarching_record
+C_FastMarching_record.restype = c_int
+C_FastMarching_record.argtypes = [
+    PREAL, c_size_t, PREAL, c_size_t, PREAL, c_size_t,
+    REAL, REAL, REAL, c_size_t, PREAL,
+    PREAL, c_size_t, PREAL, c_bool, c_bool, c_bool, POINTER(c_void_p)
+]
+
+C_FastMarching_adjoint_from_record = libfmm.FastMarching_adjoint_from_record
+C_FastMarching_adjoint_from_record.restype = c_bool
+C_FastMarching_adjoint_from_record.argtypes = [c_void_p, PREAL, PREAL, PREAL, c_size_t, PREAL, PREAL]
+
+# Windows 构建使用 UCRT，其他平台从 libfmm 的 C 运行库依赖解析 free
+C_free = (cdll.ucrtbase if os.name == "nt" else libfmm).free
+C_free.restype = None
+C_free.argtypes = [c_void_p]
