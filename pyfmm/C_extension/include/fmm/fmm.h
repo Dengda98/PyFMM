@@ -238,10 +238,14 @@ real_t FMM_raytracing(
 #define FMM_MAX_PARENTS 9  ///< 三维三阶差分最多使用的上游节点数
 
 typedef struct {
-    size_t parent[FMM_MAX_PARENTS];  ///< 上游走时节点的展平索引
-    real_t weight[FMM_MAX_PARENTS];  ///< 对应上游走时的局部导数
-    real_t slw_weight;              ///< 慢度局部导数，解析初值节点对应源点慢度
-    size_t count;                   ///< 有效上游节点数
+    size_t index;                    ///< 上游走时节点的展平索引
+    real_t weight;                   ///< 对该上游节点走时的局部导数
+} FMM_PARENT;
+
+typedef struct {
+    real_t slw_weight;               ///< 慢度局部导数，解析初值节点对应源点慢度
+    size_t count;                    ///< 有效上游节点数
+    FMM_PARENT parents[];            ///< 按各轴的差分方向依次存储有效上游节点
 } FMM_STENCIL;
 
 typedef struct {
@@ -250,7 +254,7 @@ typedef struct {
     size_t ntp;                      ///< 单个第一维切片的节点数
     size_t size;                     ///< 总节点数
     const real_t *times;             ///< 借用的走时场
-    FMM_STENCIL *nodes;              ///< 各节点最终采用的更新关系
+    unsigned char *stencils;         ///< 各节点最终采用的更新关系，按 stencil_bytes 定位
     size_t *order;                   ///< 非源节点从前端按接受顺序记录，解析初值节点从后端记录
     size_t *rank;                    ///< 0 为未定值，1 为解析初值，2 起为接受序号
     size_t count;                    ///< 已定值的非源节点数
@@ -260,7 +264,20 @@ typedef struct {
     bool *targets;                   ///< 正演提前停止的目标节点标记
     size_t pending;                  ///< 尚未定值的目标节点数
     real_t *time_adjoint;            ///< 复用的走时伴随工作数组
+    size_t stencil_bytes;            ///< 单节点模板的字节数，由网格形状和最大差分阶数确定
 } FMM_RECORD;
+
+/**
+ * 定位正演记录中指定网格节点的模板
+ *
+ * @param record   (in)正演记录
+ * @param idx      (in)节点的展平索引
+ * @return 节点模板的地址
+ */
+static inline FMM_STENCIL *fmm_record_stencil(const FMM_RECORD *record, size_t idx)
+{
+    return (FMM_STENCIL *)(record->stencils + idx*record->stencil_bytes);
+}
 
 
 /**
