@@ -88,7 +88,7 @@ static real_t get_neighbour_travt_record(
         tarr[odr+1] = TT[jdx];
         if(tarr[odr+1] >= TT[jdx+ntp]) break;
     }
-    get_diff_odr123(odr, tarr, dr, &neg_acoef, &neg_bcoef, &neg_dif);
+    get_diff_odr_inline(odr, tarr, dr, &neg_acoef, &neg_bcoef, &neg_dif);
     // --------------------------------------- positive -----------------------------------
     for(odrR=0; odrR<maxodr; ++odrR){
         if(odrR>=nr-ir-1) break;
@@ -97,7 +97,7 @@ static real_t get_neighbour_travt_record(
         tarrR[odrR+1] = TT[jdx];
         if(tarrR[odrR+1] >= TT[jdx-ntp]) break;
     }
-    get_diff_odr123(odrR, tarrR, dr, &pos_acoef, &pos_bcoef, &pos_dif);
+    get_diff_odr_inline(odrR, tarrR, dr, &pos_acoef, &pos_bcoef, &pos_dif);
     // compare positive and negative 
     if(neg_dif < pos_dif){
         dif = pos_dif;
@@ -129,7 +129,7 @@ static real_t get_neighbour_travt_record(
         tarr[odr+1] = TT[jdx];
         if(tarr[odr+1] >= TT[jdx+np]) break;
     }
-    get_diff_odr123(odr, tarr, dt, &neg_acoef, &neg_bcoef, &neg_dif);
+    get_diff_odr_inline(odr, tarr, dt, &neg_acoef, &neg_bcoef, &neg_dif);
     // --------------------------------------- positive -----------------------------------
     for(odrT=0; odrT<maxodr; ++odrT){
         if(odrT>=nt-it-1) break;
@@ -138,7 +138,7 @@ static real_t get_neighbour_travt_record(
         tarrT[odrT+1] = TT[jdx];
         if(tarrT[odrT+1] >= TT[jdx-np]) break;
     }
-    get_diff_odr123(odrT, tarrT, dt, &pos_acoef, &pos_bcoef, &pos_dif);
+    get_diff_odr_inline(odrT, tarrT, dt, &pos_acoef, &pos_bcoef, &pos_dif);
     // compare positive and negative 
     if(neg_dif < pos_dif){
         dif = pos_dif;
@@ -172,7 +172,7 @@ static real_t get_neighbour_travt_record(
         tarr[odr+1] = TT[jdx];
         if(tarr[odr+1] >= TT[jdx+1]) break;
     }
-    get_diff_odr123(odr, tarr, dp, &neg_acoef, &neg_bcoef, &neg_dif);
+    get_diff_odr_inline(odr, tarr, dp, &neg_acoef, &neg_bcoef, &neg_dif);
     // --------------------------------------- positive -----------------------------------
     for(odrP=0; odrP<maxodr; ++odrP){
         if(odrP>=np-ip-1) break;
@@ -181,7 +181,7 @@ static real_t get_neighbour_travt_record(
         tarrP[odrP+1] = TT[jdx];
         if(tarrP[odrP+1] >= TT[jdx-1]) break;
     }
-    get_diff_odr123(odrP, tarrP, dp, &pos_acoef, &pos_bcoef, &pos_dif);
+    get_diff_odr_inline(odrP, tarrP, dp, &pos_acoef, &pos_bcoef, &pos_dif);
     // compare positive and negative 
     if(neg_dif < pos_dif){
         dif = pos_dif;
@@ -242,7 +242,7 @@ static real_t get_neighbour_travt_record(
         const real_t steps[3] = {dr, dt, dp};
         const real_t bweights[3][3] = {{1.0, 0.0, 0.0}, {2.0, -0.5, 0.0}, {3.0, -1.5, 1.0/3.0}};
         real_t denom = Acoef*result - Bcoef/2.0;
-        *stencil = (FMM_STENCIL){0};
+        stencil->count = 0;
         stencil->slw_weight = clipped ? 0.0 : s/denom;
         for(size_t axis=0; axis<3; ++axis){
             if(axis_a[axis] == 0.0){
@@ -253,8 +253,8 @@ static real_t get_neighbour_travt_record(
                 size_t offset = (k+1)*strides[axis];
                 size_t parent = signs[axis] > 0 ? idx-offset : idx+offset;
                 size_t n = stencil->count++;
-                stencil->parent[n] = parent;
-                stencil->weight[n] = factor*bweights[orders[axis]-1][k]/steps[axis];
+                stencil->parents[n].index = parent;
+                stencil->parents[n].weight = factor*bweights[orders[axis]-1][k]/steps[axis];
             }
         }
     }
@@ -317,6 +317,8 @@ static HEAP_DATA * FastMarching_with_initial_record(
     char travt_stat;
     real_t maxtravt=-999;
     size_t maxidx = 0;
+    // 候选模板在整次推进中复用，仅在走时改善时写入记录
+    FMM_STENCIL *stencil = record != NULL ? malloc1d(1, record->stencil_bytes) : NULL;
     while(*psize > 0){
 
         // get the minimum one 
@@ -391,21 +393,20 @@ static HEAP_DATA * FastMarching_with_initial_record(
             travt_bak = *pt;
             if(travt1 < travt_bak)  *pt = travt1;
 
-            FMM_STENCIL stencil;
             if(sphcoord){
                 travt = get_neighbour_travt_record(
                     nr, nt, np, ntp,
                     ir, it, ip, idx,
                     maxodr, TT,
                     FMM_stat, s, dr, dt*rs[ir], dp*rs[ir]*sin_ts[it], 
-                    &travt_stat, record != NULL ? &stencil : NULL);
+                    &travt_stat, stencil);
             } else {
                 travt = get_neighbour_travt_record(
                     nr, nt, np, ntp,
                     ir, it, ip, idx,
                     maxodr, TT,
                     FMM_stat, s, dr, dt, dp, 
-                    &travt_stat, record != NULL ? &stencil : NULL);
+                    &travt_stat, stencil);
             }
             
             // printf("k, travt, travt_bak = %d, %f, %f\n", k, travt, travt_bak);
@@ -414,7 +415,9 @@ static HEAP_DATA * FastMarching_with_initial_record(
                 // printf("get_neighbour_travt failed, use the lazy one.\n");
                 travt = travt1;
                 if(record != NULL){
-                    stencil = (FMM_STENCIL){.parent = {idx0}, .weight = {1.0}, .slw_weight = h, .count = 1};
+                    stencil->count = 1;
+                    stencil->slw_weight = h;
+                    stencil->parents[0] = (FMM_PARENT){.index = idx0, .weight = 1.0};
                 }
             }
 
@@ -422,7 +425,9 @@ static HEAP_DATA * FastMarching_with_initial_record(
             if(travt < maxtravt){
                 travt = maxtravt;
                 if(record != NULL){
-                    stencil = (FMM_STENCIL){.parent = {maxidx}, .weight = {1.0}, .count = 1};
+                    stencil->count = 1;
+                    stencil->slw_weight = 0.0;
+                    stencil->parents[0] = (FMM_PARENT){.index = maxidx, .weight = 1.0};
                 }
             }
 
@@ -430,7 +435,7 @@ static HEAP_DATA * FastMarching_with_initial_record(
                 // printf("get, travt, TT[idx] = %f, %f\n", travt, TT[idx]);
                 TT[idx] = travt;
                 if(record != NULL){
-                    record->nodes[idx] = stencil;
+                    memcpy(fmm_record_stencil(record, idx), stencil, sizeof(*stencil) + stencil->count*sizeof(FMM_PARENT));
                 }
 
                 if(*pstat == FMM_CLS){ // CLOSE
@@ -462,6 +467,7 @@ static HEAP_DATA * FastMarching_with_initial_record(
         fputs("\r\033[K", stdout);
     }
 
+    free(stencil);
     return FMM_data;
 }
 
@@ -990,16 +996,21 @@ int FastMarching_record(
     size_t *heapindex = malloc1d(n, sizeof(size_t));
     HEAP_DATA *heap = malloc1d(heapcapacity, sizeof(HEAP_DATA));
     // 记录及数组位于同一块内存，节点模板和索引之后对齐走时伴随工作数组
-    size_t index_end = sizeof(FMM_RECORD) + n * (sizeof(FMM_STENCIL) + 2 * sizeof(size_t));
+    // 各轴最多有 min(maxodr, 轴长-1) 个上游节点，单节点轴不占模板空间
+    size_t rparents = nr-1 < maxodr ? nr-1 : maxodr;
+    size_t tparents = nt-1 < maxodr ? nt-1 : maxodr;
+    size_t pparents = np-1 < maxodr ? np-1 : maxodr;
+    size_t stencil_bytes = sizeof(FMM_STENCIL) + (rparents + tparents + pparents)*sizeof(FMM_PARENT);
+    size_t index_end = sizeof(FMM_RECORD) + n * (stencil_bytes + 2 * sizeof(size_t));
     size_t alignment = __alignof__(real_t);
     size_t work_offset = ((index_end + alignment - 1) / alignment) * alignment;
     FMM_RECORD *record = malloc1d(1, work_offset + n * sizeof(real_t));
-    FMM_STENCIL *nodes = (FMM_STENCIL *)(record + 1);
-    size_t *order = (size_t *)(nodes + n);
+    unsigned char *stencils = (unsigned char *)(record + 1);
+    size_t *order = (size_t *)(stencils + n*stencil_bytes);
     real_t *time_adjoint = (real_t *)((char *)record + work_offset);
     *record = (FMM_RECORD){
         .axes = {rs, ts, ps}, .shape = {nr, nt, np}, .ntp = ntp, .size = n, .times = TT,
-        .nodes = nodes, .order = order, .rank = order + n, .time_adjoint = time_adjoint,
+        .stencils = stencils, .stencil_bytes = stencil_bytes, .order = order, .rank = order + n, .time_adjoint = time_adjoint,
         .targets = earlystopping && nrec > 0 ? malloc1d(n, sizeof(bool)) : NULL
     };
     memset(time_adjoint, 0, n * sizeof(*time_adjoint));
@@ -1029,7 +1040,9 @@ int FastMarching_record(
             real_t distance = source_distance(rs[ir], ts[it], ps[ip], rr, tt, pp, sphcoord);
             // 初值节点无需参与接受顺序，距离直接记录为源点慢度偏导
             record->order[n - 1 - record->nsource++] = i;
-            record->nodes[i].slw_weight = distance;
+            FMM_STENCIL *node = fmm_record_stencil(record, i);
+            node->count = 0;
+            node->slw_weight = distance;
             TT[i] = distance * source_slowness;
             if((nr > 1 && (ir == 0 || ir == nr-1)) ||
                (nt > 1 && (it == 0 || it == nt-1)) ||
@@ -1142,10 +1155,10 @@ bool FastMarching_adjoint_from_record(FMM_RECORD *record, const real_t *receiver
             continue;
         }
         time_adjoint[i] = 0.0;
-        const FMM_STENCIL *node = record->nodes+i;
+        const FMM_STENCIL *node = fmm_record_stencil(record, i);
         Adj[i] = value*node->slw_weight;
         for(size_t j=0; j<node->count; ++j){
-            time_adjoint[node->parent[j]] += value*node->weight[j];
+            time_adjoint[node->parents[j].index] += value*node->parents[j].weight;
         }
     }
 
@@ -1153,7 +1166,7 @@ bool FastMarching_adjoint_from_record(FMM_RECORD *record, const real_t *receiver
     real_t source_adjoint = 0.0;
     for(size_t j=0; j<record->nsource; ++j){
         size_t i = record->order[record->size - 1 - j];
-        source_adjoint += time_adjoint[i]*record->nodes[i].slw_weight;
+        source_adjoint += time_adjoint[i]*fmm_record_stencil(record, i)->slw_weight;
         time_adjoint[i] = 0.0;
     }
     scatter_interpolation(record->source_indices, record->source_weights, record->ntp, record->shape[2], source_adjoint, Adj);
